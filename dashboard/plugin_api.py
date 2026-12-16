@@ -1,4 +1,5 @@
 """Desktop control plane. Mounted only under Hermes's authenticated plugin API."""
+from contextlib import asynccontextmanager
 import importlib.util
 import json
 import threading
@@ -14,7 +15,6 @@ if not spec or not spec.loader:
     raise ImportError('Missing G2 listener')
 g2 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g2)
-router = APIRouter()
 lock = threading.RLock()
 service = None
 NAME = 'hermes-g2-bridge'
@@ -36,6 +36,11 @@ def bridge_key():
     return get_secret('G2_BRIDGE_TOKEN')
 
 
+def profile_scope(root):
+    from agent.runtime_scope import bind_profile_scope
+    return bind_profile_scope(root)
+
+
 def still_enabled():
     from hermes_cli.config import load_config
     plugins = load_config().get('plugins', {})
@@ -49,18 +54,53 @@ class Settings(BaseModel):
     routes: dict[str, str]
 
 
-def controller():
+class StoredSettings(Settings):
+    enabled: bool = False
+
+
+def settings_path(root):
+    return root / 'data' / NAME / 'settings.json'
+
+
+def load_settings(root):
+    saved = settings_path(root)
+    try:
+        if not saved.is_file() or saved.is_symlink() or saved.resolve() != saved:
+            return None
+        raw = saved.read_bytes()
+        if len(raw) > 65536:
+            return None
+        return StoredSettings.model_validate_json(raw)
+    except (OSError, ValueError):
+        return None
+
+
+def save_settings(root, host, port, routes, enabled):
+    folder = root / 'data' / NAME
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if folder.resolve() != folder:
+        raise ValueError()
+    target = folder / 'settings.json'
+    if target.is_symlink():
+        raise ValueError()
+    with NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder, delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            json.dump(dict(host=host, port=port, routes=dict(routes), enabled=bool(enabled)), out)
+            out.flush()
+            tmp.replace(target)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def controller(root=None):
     global service
-    root = owner_root()
+    root = owner_root() if root is None else root
     if service is None:
         service = g2.Bridge(root, lambda: bridge_key())
-        saved = root / 'data' / NAME / 'settings.json'
-        if saved.is_file():
-            try:
-                cfg = Settings.model_validate_json(saved.read_bytes())
-                service.host, service.port, service.routes = cfg.host, cfg.port, cfg.routes
-            except (OSError, ValueError):
-                pass  # Never auto-start, even with a valid saved selection.
+        cfg = load_settings(root)
+        if cfg is not None:
+            service.host, service.port, service.routes = cfg.host, cfg.port, cfg.routes
     if root != service.root:
         raise HTTPException(403, 'Different owner.')
     return service
@@ -68,19 +108,68 @@ def controller():
 
 def watch(bridge, listener):
     # Also release the port when the package is disabled or uninstalled.
-    from agent.runtime_scope import bind_profile_scope
     try:
         while not listener.stopped.wait(3):
-            with bind_profile_scope(bridge.root):
+            with profile_scope(bridge.root):
                 if (not Path(__file__).is_file() or not still_enabled()
                         or bridge.token() not in listener.credentials):
                     break
-    except (RuntimeError, OSError, ValueError):
+    except (ImportError, RuntimeError, OSError, ValueError):
         pass  # Policy or credential unavailable: fail closed.
     finally:
         with lock:
             if bridge.server is listener:
                 bridge.stop()
+
+
+def restore():
+    with lock:
+        if service is not None and service.server is not None:
+            return
+        started = None
+        try:
+            root = owner_root()
+            with profile_scope(root):
+                bridge = controller(root)
+                if bridge.server is not None:
+                    return
+                cfg = load_settings(root)
+                if cfg is None or not cfg.enabled or not still_enabled():
+                    return
+                if not (1024 <= cfg.port <= 65535):
+                    return
+                bridge.start(cfg.host, cfg.port, cfg.routes)
+                started = bridge
+                threading.Thread(target=watch, args=(bridge, bridge.server), daemon=True).start()
+        except Exception:
+            if started is not None:
+                try:
+                    started.stop()
+                except Exception:
+                    pass
+
+
+def shutdown():
+    global service
+    with lock:
+        if service is not None:
+            try:
+                service.stop()
+            except Exception:
+                pass
+            service = None
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    restore()
+    try:
+        yield
+    finally:
+        shutdown()
+
+
+router = APIRouter(lifespan=lifespan)
 
 
 @router.get('/status')
@@ -99,18 +188,7 @@ def start(settings: Settings):
             raise HTTPException(403, 'Enable G2 Bridge on the default profile first.')
         try:
             bridge.start(settings.host, settings.port, settings.routes)
-            folder = bridge.root / 'data' / NAME
-            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if folder.resolve() != folder:
-                raise ValueError()
-            with NamedTemporaryFile(mode='w', dir=folder, delete=False) as out:
-                tmp = Path(out.name)
-                try:
-                    json.dump(dict(host=bridge.host, port=bridge.port, routes=bridge.routes), out)
-                    out.flush()
-                    tmp.replace(folder / 'settings.json')
-                finally:
-                    tmp.unlink(missing_ok=True)
+            save_settings(bridge.root, bridge.host, bridge.port, bridge.routes, True)
             threading.Thread(target=watch, args=(bridge, bridge.server), daemon=True).start()
             return bridge.status()
         except (OSError, ValueError, RuntimeError):
@@ -122,5 +200,11 @@ def start(settings: Settings):
 def stop():
     with lock:
         bridge = controller()
+        was_running = bridge.server is not None
         bridge.stop()
+        if was_running or settings_path(bridge.root).exists() or settings_path(bridge.root).is_symlink():
+            try:
+                save_settings(bridge.root, bridge.host, bridge.port, bridge.routes, False)
+            except (OSError, ValueError):
+                raise HTTPException(400, 'Stopped, but could not save state.') from None
         return bridge.status()

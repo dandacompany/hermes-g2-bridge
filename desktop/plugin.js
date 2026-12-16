@@ -688,7 +688,7 @@ function Page({ ctx }) {
         "div",
         null,
         h("strong", null, "Plugin lifecycle: "),
-        "Turn OFF (stop) the bridge listener before disabling this plugin."
+        "When left ON, restarting the Hermes backend restores the listener on the saved host, port and routes; OFF stays off. Turn OFF (stop) the bridge listener before disabling this plugin."
       )
     )
   );
