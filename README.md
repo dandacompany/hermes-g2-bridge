@@ -1,10 +1,8 @@
 # G2 Bridge for Hermes Desktop
 
+![G2 Bridge — green hermes and agent lettering on black sunglasses](docs/hero.png)
+
 Use **Even Realities G2 → Even AI → Custom Agent** with existing Hermes Bot Chats. Choose local profiles, give each a URL, and turn a private HTTP listener on or off without restarting the gateway. Community project, not affiliated with Even Realities or Nous Research.
-
-![G2 Bridge running on loopback with two example profiles](docs/desktop/06-running.png)
-
-*Hermes Desktop on macOS with two test profiles. For phone access, use your computer’s Tailscale IPv4 address instead of the loopback address shown.*
 
 [Step-by-step setup for Windows, macOS and iPhone](docs/setup.md)
 
@@ -23,6 +21,10 @@ Requires a single-owner local Hermes Desktop installation with Bot Mode, the def
 4. Bind to the host's Tailscale IPv4 address (`tailscale ip -4`) with Tailscale running on both devices (`127.0.0.1` is for local checks only). Pick an unused port (default `18790`, or `0` for automatic assignment), select profiles, edit aliases if desired and click **Turn ON**. See the [setup guide](docs/setup.md) for scoped Windows firewall rules if needed.
 5. In the Even app, open **Even AI → sliders → Agent configuration → Custom agent +** (see [Even Custom Agent](https://support.evenrealities.com/hc/en-us/articles/18505639031055-Custom-Agent-Setup-Guide)). Enter a unique **Agent name**. Paste the full address into **URL** and the bridge key alone into **Token**. Tap **Save**, then select the new entry. An authenticated `GET /<alias>/v1/models` checks the listener only, not the model or glasses.
 6. Click **Turn OFF** before changing profiles, rotating the key, disabling, updating or uninstalling. Stop closes the listener without revoking submitted work. If left **ON**, restarting the Hermes backend restores the listener on the saved host, actual port and routes automatically (when enabled on the default owner profile with a valid key); if **OFF**, restarting leaves it off while retaining the previous selection. First-time, pre-0.1.1 or unreadable settings stay off. Stopping the backend closes the listener socket. No separate login item or daemon is installed. Never run two listeners on the same port.
+
+![G2 Bridge running on loopback with two example profiles](docs/desktop/06-running.png)
+
+*Hermes Desktop on macOS with two test profiles. For phone access, use your computer’s Tailscale IPv4 address instead of the loopback address shown.*
 
 ## Security, behavior and compatibility
 
