@@ -2,15 +2,17 @@ import http.client
 import json
 import os
 import secrets
+import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from dashboard import g2
 from dashboard.g2 import Bridge
 
 
@@ -253,16 +255,49 @@ class BridgeTest(unittest.TestCase):
         (target_dir / "config.yaml").write_text("model: target\n", encoding="utf-8")
 
         linked_profile = self.root / "profiles" / "linked"
-        os.symlink(target_dir, linked_profile)
+        linked_root = self.base / "linked_root"
+        try:
+            os.symlink(target_dir, linked_profile, target_is_directory=True)
+            os.symlink(self.root, linked_root, target_is_directory=True)
+        except OSError as exc:
+            if sys.platform == "win32":
+                self.skipTest(f"symlink privilege unavailable on Windows: {exc}")
+            raise
+
         self._assert_start_refused(
             self.root, self._token_provider, "127.0.0.1", {"alpha": "linked"}
         )
-
-        linked_root = self.base / "linked_root"
-        os.symlink(self.root, linked_root)
         self._assert_start_refused(
             linked_root, self._token_provider, "127.0.0.1", {"alpha": "sample"}
         )
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows junctions only")
+    def test_refuses_windows_junction_with_value_error(self):
+        target_dir = self.base / "junction_target"
+        target_dir.mkdir()
+        (target_dir / "config.yaml").write_text("model: target\n", encoding="utf-8")
+        junc_profile = self.root / "profiles" / "junc"
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_profile), str(target_dir)], check=True, capture_output=True)
+        self.addCleanup(lambda: junc_profile.rmdir() if junc_profile.exists() else None)
+        self._assert_start_refused(self.root, self._token_provider, "127.0.0.1", {"alpha": "junc"})
+
+    def test_duplicate_bind_refused(self):
+        first = self._make_bridge()
+        first.start("127.0.0.1", 0, {"alpha": "sample"})
+        port = first.status()["port"]
+        second = self._make_bridge()
+        with self.assertRaises(OSError):
+            second.start("127.0.0.1", port, {"alpha": "sample"})
+
+    def test_same_profile_path(self):
+        win_home = r"C:\Users\Demo\.hermes\profiles\sample"
+        self.assertTrue(g2.same_profile_path(r"c:/users/demo/.hermes/profiles/SAMPLE", win_home, PureWindowsPath))
+        self.assertFalse(g2.same_profile_path(r"C:\Users\Demo\.hermes\profiles\other", win_home, PureWindowsPath))
+        self.assertFalse(g2.same_profile_path("", win_home, PureWindowsPath))
+        self.assertFalse(g2.same_profile_path(None, win_home, PureWindowsPath))
+        posix_home = "/home/demo/.hermes/profiles/sample"
+        self.assertTrue(g2.same_profile_path(posix_home, posix_home, PurePosixPath))
+        self.assertFalse(g2.same_profile_path("/home/demo/.hermes/profiles/SAMPLE", posix_home, PurePosixPath))
 
     def test_refuses_unselected_or_invalid_profile_with_value_error(self):
         for label, routes in (

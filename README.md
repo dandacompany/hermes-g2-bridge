@@ -6,9 +6,11 @@ Use **Even Realities G2 → Even AI → Custom Agent** with existing Hermes Bot 
 
 *Actual plugin page in an isolated React harness with the Hermes-mounted backend, not the Desktop shell.*
 
-## Install on the Mac that runs Hermes
+[한국어: Windows, macOS 및 iPhone 설정](docs/setup-ko.md)
 
-Requires a single-owner local Hermes Desktop installation with Bot Mode, the default profile, and an already running gateway for each selected chat. Tested on macOS with a Hermes 1.0.3 development build. This is not a hosted or multi-tenant service. Install only if you trust all selected bots and the devices on your private network.
+## Install on the Windows PC or Mac that runs Hermes
+
+Requires a single-owner local Hermes Desktop installation with Bot Mode, the default profile, and an already running gateway for each selected chat. Use native Windows or macOS, not a mix of WSL paths and Windows processes. The macOS host check uses a Hermes 1.0.3 development build. Windows CI exercises the listener and controls with temporary profiles and simulated chat RPCs, not a physical G2 or a live Desktop gateway. This is not a hosted or multi-tenant service. Install only if you trust all selected bots and the devices on your private network.
 
 1. Install the unified plugin from the repository. For reproducible installs append `--ref` followed by the full commit SHA from the release.
 
@@ -16,11 +18,18 @@ Requires a single-owner local Hermes Desktop installation with Bot Mode, the def
    hermes -p default plugins install https://github.com/dandacompany/hermes-g2-bridge --enable
    ```
 
-2. Set **G2_BRIDGE_TOKEN** through [Hermes Secrets](https://hermes-agent.nousresearch.com/docs/user-guide/secrets) in the default profile. Use a unique random URL-safe key per installation, not a Hermes access token. To generate one locally on macOS, without printing it, run `python3 -c 'import secrets,sys;sys.stdout.write(secrets.token_urlsafe(32))' | pbcopy` in your own terminal. Paste only into the secret manager and Even. Clear the clipboard afterwards. Never paste it into a chat. Refresh the host's secret environment as needed.
+2. Set **G2_BRIDGE_TOKEN** through [Hermes Secrets](https://hermes-agent.nousresearch.com/docs/user-guide/secrets) in the default profile. Use a unique random URL-safe key per installation, not a Hermes access token. Prefer a password manager with a random 64-character alphanumeric key. If you use the clipboard commands, turn off clipboard history and sync first. On Windows, generate it in PowerShell with `py -3 -c "import secrets; print(secrets.token_urlsafe(32))" | Set-Clipboard` if the Python launcher is installed. On macOS run `python3 -c 'import secrets,sys;sys.stdout.write(secrets.token_urlsafe(32))' | pbcopy` in your own terminal. Paste only into the secret manager and Even. Clear the clipboard afterwards. Never paste it into a chat. Refresh the host's secret environment as needed.
 3. In Desktop's **Capabilities → Plugins**, enable **G2 Bridge** on the default profile. Open the sidebar page on that same host. It starts **OFF**. If a bot has no Bot Chat yet, open it once in Desktop.
-4. Choose the Mac's actual Tailscale IPv4 address for phone access, with Tailscale running on both devices. `127.0.0.1` is only for local checks. Choose an unused port (default `18790`, or `0` for automatic assignment), select profiles, edit aliases if desired and click **Turn ON**.
+4. Choose the computer's actual Tailscale IPv4 address for phone access, with Tailscale running on both devices. `127.0.0.1` is only for local checks. Choose an unused port (default `18790`, or `0` for automatic assignment), select profiles, edit aliases if desired and click **Turn ON**.
 5. Copy each URL into a separate [Even Custom Agent](https://support.evenrealities.com/hc/en-us/articles/18505639031055-Custom-Agent-Setup-Guide) entry. Use the same dedicated key in each entry. Use `main` as the agent ID and `openclaw` as the model where requested. The URL ends in `/<alias>/v1/chat/completions`. An authenticated `GET /<alias>/v1/models` checks the listener only, not the model or glasses.
 6. Click **Turn OFF** before changing profiles, rotating the key, disabling, updating or uninstalling. Stop closes the listener; it does not revoke already submitted work. If left **ON**, restarting the Hermes backend restores the listener on the saved host, actual port and routes automatically (when enabled on the default owner profile with a valid key); if **OFF**, restarting leaves it off while retaining the previous selection. First-time, pre-0.1.1 or unreadable settings stay off. Stopping the backend closes the listener socket. No separate login item or daemon is installed. Never run two listeners on the same port.
+
+## Connect the phone
+
+1. Run `tailscale ip -4` on the host or copy its IPv4 address from Tailscale. On Windows, allow inbound TCP only if necessary, scoped to the host’s Tailscale address, the actual listener port and the phone’s Tailscale IP. Do not disable Defender Firewall or open a router port. Keep the PC awake and the Hermes backend running.
+2. In the Even app, open **Even AI** from Home. Tap the sliders at the top right, then **Agent settings**. Scroll down to **Custom Agent +**. The labels may differ by app language.
+3. Enter a name, paste the full URL copied from G2 Bridge, then paste the bridge key into **Token** without a `Bearer ` prefix. Save and select the entry. Repeat for each additional bot, changing the name and URL, not the key.
+4. Ask a short question on G2. Check the question in the selected Bot Chat and the reply on the glasses. Desktop history does not sync back to the Even app. If the address or port changes, update saved URLs.
 
 ## Security, behavior and compatibility
 

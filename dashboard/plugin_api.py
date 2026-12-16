@@ -26,7 +26,7 @@ def owner_root():
     scope = current_scope()
     home = Path(get_hermes_home())
     if ((scope and (not scope.is_local or not scope.can_administer))
-            or home != Path(get_default_hermes_root()) or home.is_symlink()):
+            or home != Path(get_default_hermes_root()) or g2.is_link(home)):
         raise HTTPException(403, 'Use the local default owner profile.')
     return home
 
@@ -65,7 +65,10 @@ def settings_path(root):
 def load_settings(root):
     saved = settings_path(root)
     try:
-        if not saved.is_file() or saved.is_symlink() or saved.resolve() != saved:
+        if (not saved.is_file() or g2.is_link(root) or g2.is_link(root / 'data')
+                or g2.is_link(saved.parent) or g2.is_link(saved)):
+            return None
+        if saved.resolve() != root.resolve() / 'data' / NAME / 'settings.json':
             return None
         raw = saved.read_bytes()
         if len(raw) > 65536:
@@ -76,20 +79,23 @@ def load_settings(root):
 
 
 def save_settings(root, host, port, routes, enabled):
-    folder = root / 'data' / NAME
+    data_dir = root / 'data'
+    folder = data_dir / NAME
+    if g2.is_link(root) or g2.is_link(data_dir) or g2.is_link(folder):
+        raise ValueError()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if folder.resolve() != folder:
-        raise ValueError()
     target = folder / 'settings.json'
-    if target.is_symlink():
+    if g2.is_link(target) or folder.resolve() != root.resolve() / 'data' / NAME:
         raise ValueError()
-    with NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder, delete=False) as out:
-        tmp = Path(out.name)
-        try:
+    tmp = None
+    try:
+        with NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder, delete=False) as out:
+            tmp = Path(out.name)
             json.dump(dict(host=host, port=port, routes=dict(routes), enabled=bool(enabled)), out)
             out.flush()
-            tmp.replace(target)
-        finally:
+        tmp.replace(target)
+    finally:
+        if tmp is not None:
             tmp.unlink(missing_ok=True)
 
 
@@ -202,7 +208,7 @@ def stop():
         bridge = controller()
         was_running = bridge.server is not None
         bridge.stop()
-        if was_running or settings_path(bridge.root).exists() or settings_path(bridge.root).is_symlink():
+        if was_running or settings_path(bridge.root).exists() or g2.is_link(settings_path(bridge.root)):
             try:
                 save_settings(bridge.root, bridge.host, bridge.port, bridge.routes, False)
             except (OSError, ValueError):

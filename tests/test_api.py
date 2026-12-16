@@ -3,9 +3,10 @@ import json
 import os
 import secrets
 import socket
+import sys
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -50,9 +51,19 @@ class ControlTest(unittest.TestCase):
                 api.service.stop()
                 api.service = None
 
-    def _make_app(self):
-        app = FastAPI()
-        app.include_router(api.router)
+    def _make_app(self, *, host_events=None, prefix=''):
+        if host_events is None:
+            app = FastAPI()
+        else:
+            @asynccontextmanager
+            async def host_lifespan(_app):
+                host_events.append('startup')
+                try:
+                    yield
+                finally:
+                    host_events.append('shutdown')
+            app = FastAPI(lifespan=host_lifespan)
+        app.include_router(api.router, prefix=prefix)
         return app
 
     def test_controls(self):
@@ -120,9 +131,12 @@ class ControlTest(unittest.TestCase):
                 with self.assertRaises(OSError):
                     _get_models(port, '/first/v1/models', key)
 
-                # Restart: restored via lifespan with NO page open or GET /status call.
+                # Restart: restored via merged host + router lifespan with NO page open or GET /status call.
                 scope_calls.clear()
-                with TestClient(self._make_app()) as client:
+                host_events = []
+                prefix = f'/api/plugins/{api.NAME}'
+                with TestClient(self._make_app(host_events=host_events, prefix=prefix)) as client:
+                    self.assertEqual(host_events, ['startup'])
                     self.assertEqual(scope_calls, [root])
                     self.assertEqual(_get_models(port, '/first/v1/models')[0], 401)
                     code, payload = _get_models(port, '/first/v1/models', key)
@@ -135,14 +149,14 @@ class ControlTest(unittest.TestCase):
                     self.assertIs(api.service.server, srv_before)
                     self.assertEqual(
                         client.post(
-                            '/start',
+                            prefix + '/start',
                             json=dict(host='127.0.0.1', port=port, routes={'first': 'default'}),
                         ).status_code,
                         409,
                     )
 
                     # Turn OFF explicitly and confirm settings persisted as OFF.
-                    stopped = client.post('/stop')
+                    stopped = client.post(prefix + '/stop')
                     self.assertEqual(stopped.status_code, 200)
                     self.assertFalse(stopped.json()['running'])
                     saved_off = json.loads(
@@ -152,6 +166,7 @@ class ControlTest(unittest.TestCase):
                         saved_off,
                         dict(host='127.0.0.1', port=port, routes={'first': 'default'}, enabled=False),
                     )
+                self.assertEqual(host_events, ['startup', 'shutdown'])
 
                 # Restart after OFF: must remain OFF while retaining previous selection.
                 with TestClient(self._make_app()) as client:
@@ -202,13 +217,33 @@ class ControlTest(unittest.TestCase):
             )
             folder = root / 'data' / api.NAME
             folder.mkdir(parents=True)
-            os.symlink(outside, folder / 'settings.json')
-            with (patch.object(api, 'owner_root', return_value=root),
-                  patch.object(api, 'bridge_key', return_value=key),
-                  patch.object(api, 'still_enabled', return_value=True),
-                  patch.object(api, 'profile_scope', side_effect=lambda _r: nullcontext()),
-                  TestClient(self._make_app()) as client):
-                self.assertFalse(client.get('/status').json()['running'])
+            linked = True
+            try:
+                os.symlink(outside, folder / 'settings.json')
+            except OSError:
+                if sys.platform != 'win32':
+                    raise
+                linked = False
+            if linked:
+                with (patch.object(api, 'owner_root', return_value=root),
+                      patch.object(api, 'bridge_key', return_value=key),
+                      patch.object(api, 'still_enabled', return_value=True),
+                      patch.object(api, 'profile_scope', side_effect=lambda _r: nullcontext()),
+                      TestClient(self._make_app()) as client):
+                    self.assertFalse(client.get('/status').json()['running'])
+
+    def test_save_settings_replace_failure_cleans_temp_and_keeps_existing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            folder = root / 'data' / api.NAME
+            api.save_settings(root, '127.0.0.1', 18790, {'first': 'default'}, True)
+            with patch.object(Path, 'replace', side_effect=PermissionError('locked')):
+                with self.assertRaises(PermissionError):
+                    api.save_settings(root, '127.0.0.1', 18791, {'first': 'default'}, False)
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), ['settings.json'])
+            saved = json.loads((folder / 'settings.json').read_text(encoding='utf-8'))
+            self.assertEqual(saved['port'], 18790)
+            self.assertTrue(saved['enabled'])
 
     def test_restore_respects_policy_and_never_blocks_host_startup(self):
         key = secrets.token_urlsafe(32)

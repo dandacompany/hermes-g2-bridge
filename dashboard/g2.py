@@ -7,10 +7,12 @@ import re
 import secrets
 import socket
 import socketserver
+import sys
 import threading
 import time
 import unicodedata
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Callable, NamedTuple
 
 
@@ -299,7 +301,7 @@ class Handler(socketserver.StreamRequestHandler):
 
 
 class Server(socketserver.ThreadingTCPServer):
-    allow_reuse_address = True
+    allow_reuse_address = sys.platform != 'win32'
     daemon_threads = True
 
     stopped: threading.Event
@@ -308,6 +310,11 @@ class Server(socketserver.ThreadingTCPServer):
     fleet_runner: Callable
     credentials: frozenset
     secrets: list
+
+    def server_bind(self):
+        if sys.platform == 'win32':
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def handle_error(self, request, client_address):
         pass
@@ -331,16 +338,26 @@ def make_server(host, port, entries, fleet_runner):
     return server
 
 
+def is_link(path):
+    return path.is_symlink() or getattr(path, 'is_junction', lambda: False)()
+
+
+def same_profile_path(profile_id, home, path_type=Path):
+    return isinstance(profile_id, str) and bool(profile_id) and path_type(profile_id) == path_type(home)
+
+
 def profiles(root):
-    require(root.is_dir() and not root.is_symlink())
+    require(root.is_dir() and not is_link(root))
     result = {}
-    if (root / 'config.yaml').is_file():
+    cfg = root / 'config.yaml'
+    if cfg.is_file() and not is_link(cfg):
         result['default'] = root
     parent = root / 'profiles'
-    if parent.is_dir() and not parent.is_symlink():
+    if parent.is_dir() and not is_link(parent):
         for entry in sorted(parent.iterdir()):
+            ecfg = entry / 'config.yaml'
             if (entry.name != 'default' and re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', entry.name)
-                    and not entry.is_symlink() and (entry / 'config.yaml').is_file()):
+                    and not is_link(entry) and entry.is_dir() and ecfg.is_file() and not is_link(ecfg)):
                 result[entry.name] = entry
     return result
 
@@ -354,7 +371,7 @@ def send_to_bot(home, question):
         discovery = discover_gateway_endpoint(home)
         if discovery.state != 'ready' or discovery.endpoint is None:
             raise _RefusedError('No ready gateway for this profile.')
-        require(discovery.endpoint.profile_id == str(home))
+        require(same_profile_path(discovery.endpoint.profile_id, home))
         async with connect_gateway(endpoint=discovery.endpoint) as client:
             return await bot_chat_turn(client, discovery.endpoint, question)
 
@@ -367,7 +384,7 @@ def send_to_bot(home, question):
 
 class Bridge:
     def __init__(self, root, token_provider, runner=None):
-        require(root.is_dir() and not root.is_symlink())
+        require(root.is_dir() and not is_link(root))
         self.root = root
         self.token_provider = token_provider
         self.runner = runner or self._run
