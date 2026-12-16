@@ -2,7 +2,7 @@
 
 Set up one bot first. When you ask a question on your glasses, the question should appear in that bot's existing **Bot Chat** on your computer. The reply should appear on your G2. You do not need an Even Hub developer account.
 
-[Prepare your computer](#prepare-your-computer) · [Start G2 Bridge](#start-g2-bridge) · [Set up the iPhone](#set-up-the-iphone) · [Test on your glasses](#test-on-your-glasses)
+[Prepare your computer](#prepare-your-computer) · [Install the plugin](#install-the-plugin) · [Set the token](#set-the-bridge-token) · [Start G2 Bridge](#start-g2-bridge) · [Set up the iPhone](#set-up-the-iphone) · [Test on your glasses](#test-on-your-glasses)
 
 ## Prepare your computer
 
@@ -15,27 +15,75 @@ Connect your computer and iPhone to the same Tailscale network. Keep the VPN on 
 | Windows | Open PowerShell on the PC running native Hermes Desktop. Do not mix a WSL installation with the Windows app. | Copy the PC's IPv4 address in Tailscale or run `tailscale ip -4`. |
 | macOS | Open Terminal on the Mac running Hermes Desktop. | Copy the Mac's IPv4 address from the Tailscale menu or run `tailscale ip -4`. |
 
-Install the plugin from the repository on that computer:
+## Install the plugin
+
+These screenshots show Hermes Desktop 1.0.3 on macOS with example profiles. On native Windows, use the same repository and settings. The window layout may differ.
+
+### 1. Open Hermes Market
+
+Select **Hermes Market → Plugins**. Check that the agent in the upper-right corner is **Hermes (default)**. Click the **+** button marked below (**Install from Git**).
+
+![Hermes Market with the Install from Git button outlined in orange](desktop/01-market.png)
+
+### 2. Review the repository
+
+Paste this URL into **Repository**, then click **Review repository**:
+
+```text
+https://github.com/dandacompany/hermes-g2-bridge
+```
+
+![Install plugin dialog with the GitHub repository and Review repository button](desktop/02-repository.png)
+
+### 3. Check the source and install
+
+A direct Git installation can show **Unverified**. Check the owner and repository before installing. Open **Advanced** to review the source and the target agent. To install a specific revision, paste its full 40-character commit SHA into **Pin to commit**. Leave **Force reinstall** off for a first install.
+
+Check that **Install for agent** shows the default agent, then click **Install** only if you trust the code.
+
+![Review dialog with source code, optional commit pin, target agent and Install button](desktop/03-review.png)
+
+### 4. Find the installed plugin
+
+Choose **Installed** and search for `hermes-g2-bridge`. The **G2 Bridge** card should show **On**, and **G2 Bridge** should appear in the sidebar. **On in the Market enables the plugin. It does not start the server.**
+
+![G2 Bridge enabled under Installed and visible in the sidebar](desktop/04-installed.png)
+
+If you prefer the CLI, run this **instead of** installing from the Market:
 
 ```sh
 hermes -p default plugins install https://github.com/dandacompany/hermes-g2-bridge --enable
 ```
 
-In the default profile, add a secret named `G2_BRIDGE_TOKEN` in [Hermes Secrets](https://hermes-agent.nousresearch.com/docs/user-guide/secrets). Use a password manager to generate 64 random letters and digits. Keep the value available on your phone through your password manager. Do not use a provider API key or the Hermes gateway token.
+## Set the bridge token
+
+Generate a random 64-character password using letters and digits in your password manager. Keep it available on your iPhone. Do not reuse a model API key or a Hermes gateway token.
+
+In the **default** profile, map `G2_BRIDGE_TOKEN` to that value in [Hermes Secrets](https://hermes-agent.nousresearch.com/docs/user-guide/secrets). If you use a local `.env` file instead, edit the existing file in the default Hermes home. The usual paths are `~/.hermes/.env` on macOS and `%USERPROFILE%\.hermes\.env` on Windows. Add one line with `G2_BRIDGE_TOKEN=` followed immediately by the generated value. Keep the file private. Do not overwrite other entries or add a second line for the same key.
+
+Reload the Hermes backend when it is idle if it has not picked up the new value. Open **G2 Bridge** in the sidebar and click **Refresh**. Look for **G2_BRIDGE_TOKEN ready**. The plugin shows the status, never the value.
 
 > **One token gives access to every bot you select**, including its conversation context and tools. Never send the key in chat or put it in a URL. Do not expose the bridge to the public internet.
 
 ## Start G2 Bridge
 
-1. In Hermes Desktop, open **Capabilities → Plugins**. Enable **G2 Bridge** for the default profile, then open it in the sidebar. The server starts **OFF**.
-2. Look for **G2_BRIDGE_TOKEN ready**. If it says **missing**, check the secret name and profile. Reload the backend if needed, then click **Refresh**.
-3. Enter the computer's Tailscale IPv4 address in **Bind Host**. Choose an unused **Port**, such as `18790`. With `0`, the bridge picks a free port when it starts.
-4. Under **Profiles & Route Aliases**, select a bot. Give it a short, unique alias such as `work`. Use lowercase letters, digits, hyphens or underscores. Start with a letter or digit.
-5. Click **Turn ON**. Check the address next to **ON**, then click **Copy** beside your bot. Keep the entire URL, including the alias and `/v1/chat/completions`.
+### 1. Choose the address and bots
 
-![G2 Bridge with example profiles and local test addresses](desktop.png)
+Keep the server **OFF** while you edit the settings.
 
-The example above uses `127.0.0.1` for a local test. On an iPhone, that address points to the phone itself. Use the URL copied after you set **Bind Host** to the computer's Tailscale address.
+- **Bind Host:** Enter the computer's Tailscale IPv4 address. **Do not copy `127.0.0.1` from the screenshots.** It works for testing on the computer only. On your iPhone it points back to the phone.
+- **Port:** Choose an unused port, such as `18790`. Enter `0` if you want the bridge to choose one. Use the actual port shown after startup.
+- **Profiles & Route Aliases:** Check only the bots you want to reach. Give each a unique alias using lowercase letters, digits, hyphens or underscores. Start with a letter or digit. In this example, `research` uses the alias `work`, `writing` keeps its name, and `default` is not shared.
+
+![G2 Bridge OFF with a ready token, local test address, port and two selected profiles](desktop/05-profiles.png)
+
+### 2. Turn the server on and copy the URL
+
+Click **Turn ON**. Check that **ON** shows the computer's Tailscale address and the port. Under **Endpoint URLs**, click **Copy** next to the bot you want. Keep the full path, including the alias and `/v1/chat/completions`.
+
+![G2 Bridge ON in a local-only test with a separate Copy button for each bot](desktop/06-running.png)
+
+The **Copy** button copies the URL only. Your iPhone will need the token separately. To change settings or stop accepting requests, click **Turn OFF** before disabling the plugin.
 
 ## Set up the iPhone
 
