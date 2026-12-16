@@ -1,7 +1,55 @@
-import { ROUTES_AREA, SIDEBAR_NAV_AREA } from "@hermes/plugin-sdk";
-import { createElement as h, useState, useEffect } from "react";
+import { ROUTES_AREA, SIDEBAR_NAV_AREA, host as sdkHost, useValue } from "@hermes/plugin-sdk";
+import { createElement as h, useState, useEffect, useRef } from "react";
 
 const ALIAS_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const MANUAL_SWITCH_GUIDE =
+  "Open the default agent's Bot Chat on this same machine, then return to G2 Bridge and click Refresh.";
+const EMPTY_ATOM = {
+  value: null,
+  get: () => null,
+  listen: () => () => {},
+  subscribe: () => () => {},
+};
+
+function readAtom(atom) {
+  return atom && typeof atom.get === "function" && typeof atom.listen === "function"
+    ? atom
+    : EMPTY_ATOM;
+}
+
+function readLiveScope() {
+  const state = sdkHost && sdkHost.state ? sdkHost.state : null;
+  const owner =
+    state && state.focusedSessionOwner && typeof state.focusedSessionOwner.get === "function"
+      ? state.focusedSessionOwner.get()
+      : null;
+  const conn =
+    state && state.connectionId && typeof state.connectionId.get === "function"
+      ? state.connectionId.get()
+      : null;
+  const prof =
+    state && state.profile && typeof state.profile.get === "function"
+      ? state.profile.get()
+      : null;
+  const liveProfile =
+    owner && typeof owner.profile === "string" && owner.profile
+      ? owner.profile
+      : typeof prof === "string"
+      ? prof
+      : "";
+  const liveConnectionId =
+    owner && typeof owner.connectionId === "string" && owner.connectionId
+      ? owner.connectionId
+      : typeof conn === "string"
+      ? conn
+      : "";
+  return { owner, liveConnectionId, liveProfile };
+}
+
+function isScopeCurrent(expectedConnectionId, expectedProfile) {
+  const { liveConnectionId, liveProfile } = readLiveScope();
+  return liveConnectionId === expectedConnectionId && liveProfile === expectedProfile;
+}
 
 const CSS = `
 .g2b-root {
@@ -60,6 +108,11 @@ const CSS = `
   color: #d97706;
   border-color: rgba(217, 119, 6, 0.4);
   background: rgba(217, 119, 6, 0.11);
+}
+.g2b-pill-error {
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.4);
+  background: rgba(220, 38, 38, 0.1);
 }
 .g2b-dot {
   width: 7px;
@@ -211,6 +264,12 @@ const CSS = `
   font-size: 12px;
   font-weight: 500;
 }
+.g2b-switch-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: flex-start;
+}
 .g2b-notice {
   display: flex;
   flex-direction: column;
@@ -251,35 +310,78 @@ function parsePort(value) {
   return Number.isInteger(n) && (n === 0 || n >= 1024) && n <= 65535 ? n : null;
 }
 
-function safeError(err, fallback) {
+function extractHttpStatus(err) {
+  const direct = Number(err && (err.status ?? err.statusCode));
+  if (Number.isInteger(direct) && direct >= 100 && direct <= 599) return direct;
   const raw = typeof err === "string" ? err : err && typeof err.message === "string" ? err.message : "";
-  const cleaned = raw
-    .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
-    .replace(/\s+/g, " ")
-    .trim();
-  return cleaned && cleaned.length <= 180 ? cleaned : fallback;
+  const match = raw.match(/^\s*([45]\d{2})\s*:/) || raw.match(/\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:error\s+)?([45]\d{2})\b/i);
+  return match ? Number(match[1]) : null;
+}
+
+function classifyStatusError(err, activeProfile) {
+  const code = extractHttpStatus(err);
+  if (code === 404 || code === 403) {
+    const canSwitch = activeProfile !== "default";
+    return {
+      kind: code === 404 ? "not-found" : "forbidden",
+      canSwitch,
+      message: canSwitch
+        ? `G2 Bridge is managed from the local default profile, not the currently focused agent. ${MANUAL_SWITCH_GUIDE}`
+        : "G2 Bridge is unavailable on the default profile. Confirm G2 Bridge is enabled on the local default owner profile, then click Refresh.",
+    };
+  }
+  return {
+    kind: "connection",
+    canSwitch: false,
+    message: "Could not reach the G2 Bridge backend. Confirm Hermes Desktop is running on this machine, then click Refresh.",
+  };
+}
+
+function classifyActionError(err, action) {
+  const code = extractHttpStatus(err);
+  if (action === "start") {
+    if (code === 409) return "G2 Bridge is already running.";
+    if (code === 403) return "Enable G2 Bridge on the local default owner profile first.";
+    if (code === 404) return `G2 Bridge is unavailable for the currently focused agent. ${MANUAL_SWITCH_GUIDE}`;
+    if (code === 400) return "Could not start G2 Bridge. Check token, profiles, host address, and port availability.";
+    return "Failed to start G2 Bridge.";
+  }
+  if (code === 403) return "Use the local default owner profile to stop G2 Bridge.";
+  if (code === 404) return `G2 Bridge is unavailable for the currently focused agent. ${MANUAL_SWITCH_GUIDE}`;
+  return "Failed to stop G2 Bridge.";
+}
+
+function sameOwner(a, b) {
+  return Boolean(a && b && a.connectionId === b.connectionId && a.profile === b.profile);
 }
 
 function normalizeStatus(data) {
-  const src = data && typeof data === "object" ? data : {};
-  const profiles = Array.isArray(src.profiles)
-    ? src.profiles.filter((p) => typeof p === "string" && p.length > 0)
+  if (
+    !data ||
+    typeof data !== "object" ||
+    typeof data.running !== "boolean" ||
+    typeof data.configured !== "boolean"
+  ) {
+    throw new Error("Invalid status payload");
+  }
+  const profiles = Array.isArray(data.profiles)
+    ? data.profiles.filter((p) => typeof p === "string" && p.length > 0)
     : [];
   const routes = {};
-  if (src.routes && typeof src.routes === "object") {
-    for (const [alias, profile] of Object.entries(src.routes)) {
+  if (data.routes && typeof data.routes === "object") {
+    for (const [alias, profile] of Object.entries(data.routes)) {
       if (typeof alias === "string" && typeof profile === "string") {
         routes[alias] = profile;
       }
     }
   }
   return {
-    running: Boolean(src.running),
-    host: typeof src.host === "string" && src.host ? src.host : "127.0.0.1",
-    port: typeof src.port === "number" && Number.isInteger(src.port) ? src.port : 0,
+    running: data.running,
+    host: typeof data.host === "string" && data.host ? data.host : "127.0.0.1",
+    port: typeof data.port === "number" && Number.isInteger(data.port) ? data.port : 0,
     profiles,
     routes,
-    configured: Boolean(src.configured),
+    configured: data.configured,
   };
 }
 
@@ -300,64 +402,69 @@ function buildSelection(profiles, routes) {
   return next;
 }
 
-function Page({ ctx }) {
-  const [status, setStatus] = useState({
-    running: false,
-    host: "127.0.0.1",
-    port: 0,
-    profiles: [],
-    routes: {},
-    configured: false,
-  });
-  const [host, setHost] = useState("127.0.0.1");
-  const [port, setPort] = useState("0");
+function BridgePage({ ctx, activeProfile, activeConnectionId }) {
+  const [status, setStatus] = useState(null);
+  const [loadError, setLoadError] = useState(null);
+  const [host, setHost] = useState("");
+  const [port, setPort] = useState("");
   const [selection, setSelection] = useState({});
   const [busy, setBusy] = useState(true);
+  const [switching, setSwitching] = useState(false);
   const [error, setError] = useState("");
   const [copiedAlias, setCopiedAlias] = useState("");
+  const mountedRef = useRef(true);
+  const reqIdRef = useRef(0);
 
   function applyStatus(raw) {
     const next = normalizeStatus(raw);
     setStatus(next);
+    setLoadError(null);
     setHost(next.host);
     setPort(String(next.port));
     setSelection(buildSelection(next.profiles, next.routes));
   }
 
-  async function refresh() {
+  function applyStatusFailure(err, customMessage) {
+    setStatus(null);
+    setSelection({});
+    setHost("");
+    setPort("");
+    setLoadError(
+      customMessage
+        ? { kind: "connection", canSwitch: false, message: customMessage }
+        : classifyStatusError(err, activeProfile)
+    );
+  }
+
+  async function loadStatus() {
+    const reqId = ++reqIdRef.current;
     setBusy(true);
     setError("");
     try {
       const data = await ctx.rest("/status");
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       applyStatus(data);
     } catch (err) {
-      setError(safeError(err, "Failed to load G2 Bridge status."));
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
+      applyStatusFailure(err);
     } finally {
-      setBusy(false);
+      if (mountedRef.current && reqId === reqIdRef.current) {
+        setBusy(false);
+      }
     }
   }
 
   useEffect(() => {
-    let active = true;
-    (async () => {
-      setBusy(true);
-      setError("");
-      try {
-        const data = await ctx.rest("/status");
-        if (active) applyStatus(data);
-      } catch (err) {
-        if (active) setError(safeError(err, "Failed to load G2 Bridge status."));
-      } finally {
-        if (active) setBusy(false);
-      }
-    })();
+    mountedRef.current = true;
+    loadStatus();
     return () => {
-      active = false;
+      mountedRef.current = false;
+      reqIdRef.current += 1;
     };
   }, []);
 
-  const profileNames = [...new Set([...status.profiles, ...Object.keys(selection)])];
-  const locked = status.running || busy;
+  const profileNames = status ? [...new Set([...status.profiles, ...Object.keys(selection)])] : [];
+  const locked = !status || status.running || busy || switching;
 
   function collectRoutes() {
     const routes = {};
@@ -380,7 +487,12 @@ function Page({ ctx }) {
   }
 
   async function handleStart() {
+    if (!status) return;
     setError("");
+    if (!isScopeCurrent(activeConnectionId, activeProfile)) {
+      applyStatusFailure(null, "Focused agent changed. Click Refresh to reload.");
+      return;
+    }
     if (!status.configured) {
       setError("Set G2_BRIDGE_TOKEN in Hermes Secrets before starting.");
       return;
@@ -401,30 +513,190 @@ function Page({ ctx }) {
       return;
     }
 
+    const reqId = ++reqIdRef.current;
     setBusy(true);
     try {
       const data = await ctx.rest("/start", {
         method: "POST",
         body: { host: cleanHost, port: Number(parsedPort), routes: collected.routes },
       });
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       applyStatus(data);
     } catch (err) {
-      setError(safeError(err, "Failed to start G2 Bridge."));
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
+      const code = extractHttpStatus(err);
+      if (code === 400) {
+        setError(classifyActionError(err, "start"));
+      } else if (code === 404 || code === 403) {
+        applyStatusFailure(err);
+      } else if (code === 409) {
+        applyStatusFailure(err, "G2 Bridge is already running. Click Refresh to reload the current state.");
+      } else {
+        applyStatusFailure(err, "Could not confirm G2 Bridge state after starting. Click Refresh before trying again.");
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current && reqId === reqIdRef.current) {
+        setBusy(false);
+      }
     }
   }
 
   async function handleStop() {
+    if (!status || !status.running) return;
     setError("");
+    if (!isScopeCurrent(activeConnectionId, activeProfile)) {
+      applyStatusFailure(null, "Focused agent changed. Click Refresh to reload.");
+      return;
+    }
+    const reqId = ++reqIdRef.current;
     setBusy(true);
     try {
       const data = await ctx.rest("/stop", { method: "POST" });
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       applyStatus(data);
     } catch (err) {
-      setError(safeError(err, "Failed to stop G2 Bridge."));
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
+      const code = extractHttpStatus(err);
+      if (code === 404 || code === 403) {
+        applyStatusFailure(err);
+      } else {
+        applyStatusFailure(err, "Could not confirm G2 Bridge state after stopping. Click Refresh before trying again.");
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current && reqId === reqIdRef.current) {
+        setBusy(false);
+      }
+    }
+  }
+
+  async function handleOpenAsDefault() {
+    if (busy || switching) return;
+    setError("");
+    const ownerAtom = sdkHost && sdkHost.state && sdkHost.state.focusedSessionOwner;
+    if (
+      !ownerAtom ||
+      typeof ownerAtom.get !== "function" ||
+      typeof sdkHost.profileRoutes !== "function" ||
+      typeof sdkHost.requestProfile !== "function" ||
+      typeof sdkHost.openSession !== "function" ||
+      typeof sdkHost.navigate !== "function"
+    ) {
+      setError(`Automatic switching is not supported in this Desktop version. ${MANUAL_SWITCH_GUIDE}`);
+      return;
+    }
+    if (!isScopeCurrent(activeConnectionId, activeProfile)) {
+      applyStatusFailure(null, `Focused agent changed. ${MANUAL_SWITCH_GUIDE}`);
+      return;
+    }
+
+    const startOwner = ownerAtom.get();
+    const storedSessionAtom = sdkHost.state && sdkHost.state.focusedStoredSessionId;
+    const hasStoredSession = Boolean(storedSessionAtom && typeof storedSessionAtom.get === "function");
+    const startStoredSessionId = hasStoredSession ? storedSessionAtom.get() : undefined;
+    const targetConnectionId =
+      startOwner && typeof startOwner.connectionId === "string" && startOwner.connectionId
+        ? startOwner.connectionId
+        : null;
+    if (!targetConnectionId || (activeConnectionId && targetConnectionId !== activeConnectionId)) {
+      setError(`Could not determine the active local machine. ${MANUAL_SWITCH_GUIDE}`);
+      return;
+    }
+
+    function preOpenContextIntact() {
+      return (
+        sameOwner(ownerAtom.get(), startOwner) &&
+        isScopeCurrent(activeConnectionId, activeProfile) &&
+        (!hasStoredSession || storedSessionAtom.get() === startStoredSessionId)
+      );
+    }
+
+    setSwitching(true);
+    try {
+      const routes = await sdkHost.profileRoutes(targetConnectionId);
+      if (!mountedRef.current) return;
+      if (!preOpenContextIntact()) {
+        setError(`Focused session changed. ${MANUAL_SWITCH_GUIDE}`);
+        return;
+      }
+      const matching = Array.isArray(routes)
+        ? routes.filter(
+            (r) =>
+              r &&
+              typeof r === "object" &&
+              r.connectionId === targetConnectionId &&
+              r.mode === "local" &&
+              r.profile === "default" &&
+              r.targetProfile === "default"
+          )
+        : [];
+      if (matching.length !== 1) {
+        setError(`Could not find a unique local default profile on this machine. ${MANUAL_SWITCH_GUIDE}`);
+        return;
+      }
+      const route = matching[0];
+      const listed = await sdkHost.requestProfile(route, "session.list", {
+        profile: "default",
+        title: "Bot Chat",
+        include_hidden: true,
+        limit: 2,
+      });
+      if (!mountedRef.current) return;
+      if (!preOpenContextIntact()) {
+        setError(`Focused session changed. ${MANUAL_SWITCH_GUIDE}`);
+        return;
+      }
+      const sessions = listed && Array.isArray(listed.sessions) ? listed.sessions : null;
+      if (!sessions || sessions.length !== 1) {
+        setError(`Could not find an existing default Bot Chat on this machine. ${MANUAL_SWITCH_GUIDE}`);
+        return;
+      }
+      const row = sessions[0];
+      const sid = row && typeof row.session_id === "string" ? row.session_id : "";
+      const validRow =
+        Boolean(row && typeof row === "object") &&
+        typeof row.id === "string" &&
+        row.id.length > 0 &&
+        sid.length > 0 &&
+        row.resolved_id === sid &&
+        row.root_title === "Bot Chat" &&
+        (row.source === "gui" || row.source === "local");
+      if (!validRow) {
+        setError(`Could not verify the default Bot Chat session. ${MANUAL_SWITCH_GUIDE}`);
+        return;
+      }
+
+      await sdkHost.openSession(sid, {
+        route,
+        profile: "default",
+        intent: "tab",
+        workspaceMode: "bots",
+        workspaceOwnerKey: `bot:${route.connectionId}::default`,
+        keepAllProfilesScope: true,
+        awaitHydration: true,
+      });
+
+      const afterOwner = ownerAtom.get();
+      if (!afterOwner || afterOwner.connectionId !== route.connectionId || afterOwner.profile !== "default") {
+        if (mountedRef.current) {
+          setError(`Focused agent changed before switching completed. ${MANUAL_SWITCH_GUIDE}`);
+        }
+        return;
+      }
+      if (hasStoredSession && storedSessionAtom.get() !== sid) {
+        if (mountedRef.current) {
+          setError(`Focused session changed before switching completed. ${MANUAL_SWITCH_GUIDE}`);
+        }
+        return;
+      }
+      await sdkHost.navigate("/g2-bridge");
+    } catch {
+      if (mountedRef.current) {
+        setError(`Could not switch to the local default profile automatically. ${MANUAL_SWITCH_GUIDE}`);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setSwitching(false);
+      }
     }
   }
 
@@ -434,7 +706,9 @@ function Page({ ctx }) {
       const ok = Boolean(await ctx.os.writeClipboard(url));
       if (ok) {
         setCopiedAlias(alias);
-        setTimeout(() => setCopiedAlias((cur) => (cur === alias ? "" : cur)), 1800);
+        setTimeout(() => {
+          if (mountedRef.current) setCopiedAlias((cur) => (cur === alias ? "" : cur));
+        }, 1800);
       } else {
         setError("Failed to copy URL to clipboard.");
       }
@@ -463,9 +737,24 @@ function Page({ ctx }) {
     }));
   }
 
-  const previewHost = status.running ? status.host : host.trim() || "127.0.0.1";
-  const previewPort = status.running ? status.port : parsePort(port);
-  const previewEntries = status.running
+  const headerPillClass = status
+    ? `g2b-pill ${status.running ? "g2b-pill-on" : ""}`
+    : loadError
+    ? "g2b-pill g2b-pill-error"
+    : "g2b-pill";
+  const headerPillLabel = status
+    ? status.running
+      ? `ON · ${status.host}:${status.port}`
+      : "OFF"
+    : loadError
+    ? "Connection Error"
+    : "Loading...";
+
+  const previewHost = status ? (status.running ? status.host : host.trim() || "127.0.0.1") : "";
+  const previewPort = status ? (status.running ? status.port : parsePort(port)) : null;
+  const previewEntries = !status
+    ? []
+    : status.running
     ? Object.entries(status.routes)
     : profileNames
         .filter((p) => selection[p]?.selected && selection[p]?.alias?.trim())
@@ -485,12 +774,7 @@ function Page({ ctx }) {
           "h1",
           { className: "g2b-title" },
           "G2 Bridge",
-          h(
-            "span",
-            { className: `g2b-pill ${status.running ? "g2b-pill-on" : ""}` },
-            h("span", { className: "g2b-dot" }),
-            status.running ? `ON · ${status.host}:${status.port}` : "OFF"
-          )
+          h("span", { className: headerPillClass }, h("span", { className: "g2b-dot" }), headerPillLabel)
         ),
         h("p", { className: "g2b-sub" }, "Local listener bridging selected Hermes main Bot Chats.")
       ),
@@ -502,7 +786,7 @@ function Page({ ctx }) {
           {
             type: "button",
             className: "g2b-btn g2b-btn-primary",
-            disabled: busy || status.running || !status.configured,
+            disabled: !status || busy || switching || status.running || !status.configured,
             onClick: handleStart,
           },
           "Turn ON"
@@ -512,7 +796,7 @@ function Page({ ctx }) {
           {
             type: "button",
             className: "g2b-btn g2b-btn-stop",
-            disabled: busy || !status.running,
+            disabled: !status || busy || switching || !status.running,
             onClick: handleStop,
           },
           "Turn OFF"
@@ -522,157 +806,188 @@ function Page({ ctx }) {
           {
             type: "button",
             className: "g2b-btn",
-            disabled: busy,
-            onClick: refresh,
+            disabled: busy || switching,
+            onClick: loadStatus,
           },
           "Refresh"
         )
       )
     ),
     error ? h("div", { className: "g2b-error", role: "alert" }, error) : null,
-    h(
-      "section",
-      { className: "g2b-card" },
-      h(
-        "div",
-        { className: "g2b-card-head" },
-        h("h2", { className: "g2b-card-title" }, "Listener & Auth"),
-        h(
-          "span",
-          { className: `g2b-pill ${status.configured ? "g2b-pill-on" : "g2b-pill-warn"}` },
-          h("span", { className: "g2b-dot" }),
-          status.configured ? "G2_BRIDGE_TOKEN ready" : "G2_BRIDGE_TOKEN missing"
-        )
-      ),
-      h(
-        "div",
-        { className: "g2b-grid" },
-        h(
-          "label",
-          { className: "g2b-field" },
-          h("span", { className: "g2b-label" }, "Bind Host"),
-          h("input", {
-            type: "text",
-            className: "g2b-input",
-            value: host,
-            disabled: locked,
-            placeholder: "127.0.0.1",
-            onChange: (e) => setHost(e.target.value),
-          }),
-          h("span", { className: "g2b-hint" }, "Loopback (127.0.0.1) or private Tailscale IPv4 (100.64.0.0/10) only.")
-        ),
-        h(
-          "label",
-          { className: "g2b-field" },
-          h("span", { className: "g2b-label" }, "Port"),
-          h("input", {
-            type: "number",
-            min: 0,
-            max: 65535,
-            className: "g2b-input",
-            value: port,
-            disabled: locked,
-            onChange: (e) => setPort(e.target.value),
-          }),
-          h("span", { className: "g2b-hint" }, "Use 0 for an ephemeral port.")
-        )
-      ),
-      !status.configured
-        ? h(
-            "p",
-            { className: "g2b-hint", style: { marginTop: "10px" } },
-            "Configure ",
-            h("code", { className: "g2b-code" }, "G2_BRIDGE_TOKEN"),
-            " in Hermes Secrets to enable the bridge."
-          )
-        : null
-    ),
-    h(
-      "section",
-      { className: "g2b-card" },
-      h(
-        "div",
-        { className: "g2b-card-head" },
-        h("h2", { className: "g2b-card-title" }, "Profiles & Route Aliases"),
-        h(
-          "span",
-          { className: "g2b-hint" },
-          status.running ? "Stop bridge to edit selection." : "Explicitly choose profiles to expose."
-        )
-      ),
-      profileNames.length === 0
-        ? h("p", { className: "g2b-hint" }, "No Hermes profiles discovered. Click Refresh to rescan.")
-        : h(
-            "div",
-            { className: "g2b-list" },
-            profileNames.map((profile) => {
-              const entry = selection[profile] || { selected: false, alias: defaultAlias(profile) };
-              return h(
+    !status
+      ? h(
+          "section",
+          { className: "g2b-card g2b-switch-box" },
+          loadError
+            ? h("div", { className: "g2b-error", role: "alert", style: { marginBottom: 0, width: "100%" } }, loadError.message)
+            : h("p", { className: "g2b-hint" }, "Checking G2 Bridge status..."),
+          loadError && loadError.canSwitch
+            ? h(
                 "div",
-                { className: "g2b-row", key: profile },
-                h(
-                  "label",
-                  { className: "g2b-check" },
-                  h("input", {
-                    type: "checkbox",
-                    checked: Boolean(entry.selected),
-                    disabled: locked,
-                    onChange: (e) => toggleProfile(profile, e.target.checked),
-                  }),
-                  h("span", { className: "g2b-code" }, profile)
-                ),
-                h(
-                  "div",
-                  { className: "g2b-alias-wrap" },
-                  h("span", { className: "g2b-label" }, "/"),
-                  h("input", {
-                    type: "text",
-                    className: "g2b-input",
-                    value: entry.alias,
-                    disabled: locked || !entry.selected,
-                    placeholder: "alias",
-                    "aria-label": `Alias for ${profile}`,
-                    onChange: (e) => updateAlias(profile, e.target.value),
-                  })
-                )
-              );
-            })
-          )
-    ),
-    h(
-      "section",
-      { className: "g2b-card" },
-      h(
-        "div",
-        { className: "g2b-card-head" },
-        h("h2", { className: "g2b-card-title" }, "Endpoint URLs"),
-        h("span", { className: "g2b-hint" }, "Use with G2_BRIDGE_TOKEN as Bearer auth.")
-      ),
-      previewEntries.length === 0 || !previewPort || !isValidHost(previewHost) || collectRoutes().error
-        ? h("p", { className: "g2b-hint" }, "Select at least one profile and valid port to preview URLs.")
-        : h(
-            "div",
-            { className: "g2b-list" },
-            previewEntries.map(([alias, profile]) => {
-              const url = `http://${previewHost}:${previewPort}/${alias}/v1/chat/completions`;
-              return h(
-                "div",
-                { className: "g2b-url-row", key: `${alias}:${profile}` },
-                h("span", { className: "g2b-code" }, url),
+                { className: "g2b-switch-box" },
                 h(
                   "button",
                   {
                     type: "button",
-                    className: "g2b-btn g2b-btn-sm",
-                    disabled: busy,
-                    onClick: () => handleCopy(alias, url),
+                    className: "g2b-btn g2b-btn-primary",
+                    disabled: busy || switching,
+                    onClick: handleOpenAsDefault,
                   },
-                  copiedAlias === alias ? "Copied" : "Copy"
+                  switching ? "Switching..." : "Open G2 Bridge as default"
+                ),
+                h(
+                  "p",
+                  { className: "g2b-hint" },
+                  "Changes your active chat focus to the default agent's Bot Chat on this same machine, then returns to G2 Bridge."
                 )
-              );
-            })
-          )
-    ),
+              )
+            : null
+        )
+      : [
+          h(
+            "section",
+            { className: "g2b-card", key: "listener" },
+            h(
+              "div",
+              { className: "g2b-card-head" },
+              h("h2", { className: "g2b-card-title" }, "Listener & Auth"),
+              h(
+                "span",
+                { className: `g2b-pill ${status.configured ? "g2b-pill-on" : "g2b-pill-warn"}` },
+                h("span", { className: "g2b-dot" }),
+                status.configured ? "G2_BRIDGE_TOKEN ready" : "G2_BRIDGE_TOKEN missing"
+              )
+            ),
+            h(
+              "div",
+              { className: "g2b-grid" },
+              h(
+                "label",
+                { className: "g2b-field" },
+                h("span", { className: "g2b-label" }, "Bind Host"),
+                h("input", {
+                  type: "text",
+                  className: "g2b-input",
+                  value: host,
+                  disabled: locked,
+                  placeholder: "127.0.0.1",
+                  onChange: (e) => setHost(e.target.value),
+                }),
+                h("span", { className: "g2b-hint" }, "Loopback (127.0.0.1) or private Tailscale IPv4 (100.64.0.0/10) only.")
+              ),
+              h(
+                "label",
+                { className: "g2b-field" },
+                h("span", { className: "g2b-label" }, "Port"),
+                h("input", {
+                  type: "number",
+                  min: 0,
+                  max: 65535,
+                  className: "g2b-input",
+                  value: port,
+                  disabled: locked,
+                  onChange: (e) => setPort(e.target.value),
+                }),
+                h("span", { className: "g2b-hint" }, "Use 0 for an ephemeral port.")
+              )
+            ),
+            !status.configured
+              ? h(
+                  "p",
+                  { className: "g2b-hint", style: { marginTop: "10px" } },
+                  "Configure ",
+                  h("code", { className: "g2b-code" }, "G2_BRIDGE_TOKEN"),
+                  " in Hermes Secrets to enable the bridge."
+                )
+              : null
+          ),
+          h(
+            "section",
+            { className: "g2b-card", key: "profiles" },
+            h(
+              "div",
+              { className: "g2b-card-head" },
+              h("h2", { className: "g2b-card-title" }, "Profiles & Route Aliases"),
+              h(
+                "span",
+                { className: "g2b-hint" },
+                status.running ? "Stop bridge to edit selection." : "Explicitly choose profiles to expose."
+              )
+            ),
+            profileNames.length === 0
+              ? h("p", { className: "g2b-hint" }, "No Hermes profiles discovered. Click Refresh to rescan.")
+              : h(
+                  "div",
+                  { className: "g2b-list" },
+                  profileNames.map((profile) => {
+                    const entry = selection[profile] || { selected: false, alias: defaultAlias(profile) };
+                    return h(
+                      "div",
+                      { className: "g2b-row", key: profile },
+                      h(
+                        "label",
+                        { className: "g2b-check" },
+                        h("input", {
+                          type: "checkbox",
+                          checked: Boolean(entry.selected),
+                          disabled: locked,
+                          onChange: (e) => toggleProfile(profile, e.target.checked),
+                        }),
+                        h("span", { className: "g2b-code" }, profile)
+                      ),
+                      h(
+                        "div",
+                        { className: "g2b-alias-wrap" },
+                        h("span", { className: "g2b-label" }, "/"),
+                        h("input", {
+                          type: "text",
+                          className: "g2b-input",
+                          value: entry.alias,
+                          disabled: locked || !entry.selected,
+                          placeholder: "alias",
+                          "aria-label": `Alias for ${profile}`,
+                          onChange: (e) => updateAlias(profile, e.target.value),
+                        })
+                      )
+                    );
+                  })
+                )
+          ),
+          h(
+            "section",
+            { className: "g2b-card", key: "urls" },
+            h(
+              "div",
+              { className: "g2b-card-head" },
+              h("h2", { className: "g2b-card-title" }, "Endpoint URLs"),
+              h("span", { className: "g2b-hint" }, "Use with G2_BRIDGE_TOKEN as Bearer auth.")
+            ),
+            previewEntries.length === 0 || !previewPort || !isValidHost(previewHost) || collectRoutes().error
+              ? h("p", { className: "g2b-hint" }, "Select at least one profile and valid port to preview URLs.")
+              : h(
+                  "div",
+                  { className: "g2b-list" },
+                  previewEntries.map(([alias, profile]) => {
+                    const url = `http://${previewHost}:${previewPort}/${alias}/v1/chat/completions`;
+                    return h(
+                      "div",
+                      { className: "g2b-url-row", key: `${alias}:${profile}` },
+                      h("span", { className: "g2b-code" }, url),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "g2b-btn g2b-btn-sm",
+                          disabled: busy || switching,
+                          onClick: () => handleCopy(alias, url),
+                        },
+                        copiedAlias === alias ? "Copied" : "Copy"
+                      )
+                    );
+                  })
+                )
+          ),
+        ],
     h(
       "section",
       { className: "g2b-card g2b-notice" },
@@ -692,6 +1007,27 @@ function Page({ ctx }) {
       )
     )
   );
+}
+
+function Page({ ctx }) {
+  const state = sdkHost && sdkHost.state ? sdkHost.state : null;
+  const profile = useValue(readAtom(state && state.profile));
+  const focusedOwner = useValue(readAtom(state && state.focusedSessionOwner));
+  const connectionId = useValue(readAtom(state && state.connectionId));
+  const activeProfile =
+    focusedOwner && typeof focusedOwner.profile === "string" && focusedOwner.profile
+      ? focusedOwner.profile
+      : typeof profile === "string"
+      ? profile
+      : "";
+  const activeConnectionId =
+    focusedOwner && typeof focusedOwner.connectionId === "string" && focusedOwner.connectionId
+      ? focusedOwner.connectionId
+      : typeof connectionId === "string"
+      ? connectionId
+      : "";
+  const scopeKey = `${activeConnectionId}\0${activeProfile}`;
+  return h(BridgePage, { key: scopeKey, ctx, activeProfile, activeConnectionId });
 }
 
 export default {

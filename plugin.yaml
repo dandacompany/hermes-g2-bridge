@@ -1,5 +1,5 @@
 name: hermes-g2-bridge
-version: "0.2.0"
+version: "0.2.1"
 description: Connect Even G2 Custom Agent to selected local Hermes Bot Chats over a private listener.
 author: dandacompany
 requires_hermes: ">=1.0.3"

@@ -133,6 +133,7 @@ To add another bot, turn the bridge off, keep the first profile selected, add th
 
 | What you see | What to check |
 | --- | --- |
+| Connection Error when opening G2 Bridge from another agent | G2 Bridge is managed from the local **default** profile. Click **Open G2 Bridge as default** (this switches your active chat focus to the default agent's **Bot Chat** on the same machine and returns to G2 Bridge), or open the default agent's **Bot Chat** manually, return to **G2 Bridge**, and click **Refresh**. |
 | Save fails | Keep the computer awake. Check Tailscale on both devices, **ON**, the exact port, alias and token. On Windows, if Defender Firewall blocks access, scope an inbound TCP rule to the PC's Tailscale address, the bridge port and the phone's Tailscale address as the remote IP. Do not disable the firewall or forward a router port. |
 | Save works, but no reply appears | Check the bot's gateway, current task and pending approvals in Desktop. Look for the question before retrying so you do not submit it twice. |
 | Desktop messages do not appear on the phone | The bot keeps its conversation context. The Even app sends the current question and displays its reply. It does not import Desktop history. |
