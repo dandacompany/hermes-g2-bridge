@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 REPO_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -22,6 +23,7 @@ class BridgeTest(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.base = Path(self._tmp.name).resolve()
         self.root = self.base / "hermes"
+        self.log = self.root / "data" / "hermes-g2-bridge" / "requests.jsonl"
 
         sample_dir = self.root / "profiles" / "sample"
         sample_dir.mkdir(parents=True)
@@ -199,6 +201,101 @@ class BridgeTest(unittest.TestCase):
         bridge_obj.stop()
         with self.assertRaises(OSError):
             self._post_even(port, "/alpha/v1/chat/completions", self._token, "after stop")
+
+    def test_request_log_stages_and_privacy(self):
+        at_entry = []
+
+        def runner(route, question, secrets_list):
+            if self.log.exists():
+                at_entry.append(self.log.read_bytes().splitlines()[-1])
+            if question == "fail-input":
+                raise RuntimeError("private-error")
+            return "private-answer"
+
+        bridge = self._make_bridge(runner=runner)
+        bridge.start("127.0.0.1", 0, {"alpha": "sample"})
+        port = bridge.port
+        auth = [("Authorization", "Bearer " + self._token)]
+        get = "/alpha/v1/models"
+        post = "/alpha/v1/chat/completions"
+        self.assertEqual(self._request(port, "GET", "/private-path", auth)[0], 400)
+        self.assertEqual(self._request(port, "GET", get, auth + auth)[0], 400)
+        self.assertEqual(self._request(port, "GET", get, auth + [("User-Agent", "private-header")])[0], 200)
+        self.assertEqual(self._post_even(port, post, "wrong-key", "private-input"), (401, {}))
+        self.assertEqual(self._post_even(port, post, self._token, " "), (400, {}))
+        with bridge.server.fleet_locks["alpha"]:
+            self.assertEqual(self._post_even(port, post, self._token, "private-input"), (409, {}))
+        self.assertEqual(self._post_even(port, post, self._token, "fail-input"), (502, {}))
+        self.assertEqual(self._post_even(port, post, self._token, "private-input"),
+                         (200, {"choices": [{"message": {"content": "private-answer"}}]}))
+
+        self.assertTrue(self.log.is_file())
+        raw = self.log.read_bytes()
+        for forbidden in (self._token, "wrong-key", "private-", "fail-input", "sample",
+                          "127.0.0.1", "Bearer", "Authorization", get, post):
+            self.assertFalse(forbidden.encode() in raw, "sensitive value in request log")
+        lines = raw.splitlines()
+        rows = [json.loads(line) for line in lines]
+        self.assertEqual([(r["kind"], r["alias"], r["auth"], r["status"]) for r in rows], [
+            ("GET", "-", "unchecked", 400),
+            ("GET", "alpha", "unchecked", 400),
+            ("GET", "alpha", "ok", 200),
+            ("POST", "alpha", "failed", 401),
+            ("POST", "alpha", "ok", 400),
+            ("POST", "alpha", "ok", 409),
+            ("POST", "alpha", "ok", "processing"),
+            ("POST", "alpha", "ok", 502),
+            ("POST", "alpha", "ok", "processing"),
+            ("POST", "alpha", "ok", 200),
+        ])
+        self.assertEqual(at_entry, [lines[6], lines[8]])
+        for r in rows:
+            self.assertEqual(set(r), {"time", "kind", "alias", "auth", "status", "elapsed_ms"})
+            self.assertIsNotNone(datetime.fromisoformat(r["time"]).utcoffset())
+            self.assertIs(type(r["elapsed_ms"]), int)
+            self.assertGreaterEqual(r["elapsed_ms"], 0)
+        for i in (6, 8):
+            self.assertEqual(rows[i]["time"], rows[i + 1]["time"])
+            self.assertLessEqual(rows[i]["elapsed_ms"], rows[i + 1]["elapsed_ms"])
+
+    def test_request_log_rotation(self):
+        bridge = self._make_bridge()
+        bridge.start("127.0.0.1", 0, {"alpha": "sample"})
+        auth = [("Authorization", "Bearer " + self._token)]
+        self.log.parent.mkdir(parents=True)
+        limit = 64 * 1024
+        for marker in (b"1\n", b"2\n"):
+            filled = marker * (limit // 2)
+            self.log.write_bytes(filled)
+            self.assertEqual(self._request(bridge.port, "GET", "/alpha/v1/models", auth)[0], 200)
+            self.assertEqual(json.loads(self.log.read_bytes())["status"], 200)
+            self.assertEqual(self.log.with_suffix(".jsonl.1").read_bytes(), filled)
+        self.assertEqual(sorted(p.name for p in self.log.parent.iterdir()),
+                         ["requests.jsonl", "requests.jsonl.1"])
+
+    def test_request_log_failure_does_not_change_response(self):
+        self.log.parent.parent.mkdir()
+        self.log.parent.touch()
+        bridge = self._make_bridge()
+        bridge.start("127.0.0.1", 0, {"alpha": "sample"})
+        self.assertEqual(self._post_even(bridge.port, "/alpha/v1/chat/completions",
+                                         self._token, "ping"),
+                         (200, {"choices": [{"message": {"content": self.long_reply}}]}))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_request_log_skips_symlink(self):
+        self.log.parent.mkdir(parents=True)
+        target = self.base / "untouched"
+        try:
+            self.log.symlink_to(target)
+        except OSError:
+            if sys.platform == "win32":
+                self.skipTest("symlink privilege unavailable")
+            raise
+        bridge = self._make_bridge()
+        bridge.start("127.0.0.1", 0, {"alpha": "sample"})
+        self.assertEqual(self._request(bridge.port, "GET", "/alpha/v1/models")[0], 401)
+        self.assertFalse(target.exists())
 
     def test_busy_route_and_rotated_key(self):
         bridge = self._make_bridge()

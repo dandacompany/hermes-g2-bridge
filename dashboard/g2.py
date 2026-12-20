@@ -3,6 +3,7 @@ import asyncio
 import hmac
 import ipaddress
 import json
+import os
 import re
 import secrets
 import socket
@@ -12,6 +13,7 @@ import threading
 import time
 import unicodedata
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, NamedTuple
 
@@ -23,6 +25,8 @@ class Route(NamedTuple):
 
 TAILSCALE_NETWORK = ipaddress.IPv4Network('100.64.0.0/10')
 LIMIT = 16384
+REQUEST_LOG_BYTES = 64 * 1024
+_log_lock = threading.Lock()
 
 
 class Invalid(ValueError):
@@ -213,10 +217,39 @@ def deadline(sock, seconds):
         timer.cancel()
 
 
+def _append_request(root, line):
+    folder = root / 'data' / 'hermes-g2-bridge'
+    path = folder / 'requests.jsonl'
+    with _log_lock:
+        if any(is_link(p) for p in (root, root / 'data', folder, path)):
+            return
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if path.exists():
+            if not path.is_file() or path.stat().st_nlink != 1:
+                return
+            if path.stat().st_size + len(line) > REQUEST_LOG_BYTES:
+                path.replace(folder / 'requests.jsonl.1')
+        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0)
+        with os.fdopen(os.open(path, flags, 0o600), 'ab') as out:
+            out.write(line)
+
+
 class Handler(socketserver.StreamRequestHandler):
     server: "Server"
 
+    def _record(self, status):
+        try:
+            row = dict(time=self.request_time, kind=self.kind, alias=self.alias, auth=self.auth,
+                       status=status, elapsed_ms=(time.monotonic_ns() - self.started_ns) // 1_000_000)
+            _append_request(self.server.log_root, (json.dumps(row) + '\n').encode())
+        except Exception:
+            # Diagnostics must never change a response or expose an exception.
+            pass
+
     def handle(self):
+        self.started_ns = time.monotonic_ns()
+        self.request_time = datetime.now(timezone.utc).isoformat(timespec='microseconds')
+        self.kind, self.alias, self.auth = 'unknown', '-', 'unchecked'
         try:
             with deadline(self.connection, 5):
                 entry, question = self.read_request()
@@ -234,6 +267,7 @@ class Handler(socketserver.StreamRequestHandler):
                 else:
                     try:
                         require(not self.server.stopped.is_set())
+                        self._record('processing')
                         content = display(
                             self.server.fleet_runner(route, question, self.server.secrets),
                             self.server.secrets,
@@ -245,15 +279,21 @@ class Handler(socketserver.StreamRequestHandler):
                         lock.release()
         except Exception:
             status, obj = 400, {}
+        self._record(status)
         raw = json.dumps(obj, ensure_ascii=False).encode()
         self.wfile.write(f'HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\n'
                          f'Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n'.encode() + raw)
 
     def read_request(self):
         line = self.rfile.readline(256)
+        if line.startswith(b'GET '):
+            self.kind = 'GET'
+        elif line.startswith(b'POST '):
+            self.kind = 'POST'
         route_hit = self.server.path_routes.get(line)
         require(route_hit is not None)
         target_entry, is_post = route_hit
+        self.alias = target_entry[0].name
         headers = {}
         count = 0
         while True:
@@ -271,7 +311,9 @@ class Handler(socketserver.StreamRequestHandler):
             headers[name] = val.strip()
         token = headers.get('authorization', '')
         if not hmac.compare_digest('Bearer ' + target_entry[1], token):
+            self.auth = 'failed'
             return None, None
+        self.auth = 'ok'
         require(set(headers) <= {'authorization', 'host', 'connection', 'accept', 'user-agent',
                                  'accept-encoding', 'accept-language', 'cache-control', 'x-forwarded-for',
                                  'x-forwarded-proto', 'x-forwarded-host', 'tailscale-user-login',
@@ -305,6 +347,7 @@ class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
     stopped: threading.Event
+    log_root: Path
     path_routes: dict
     fleet_locks: dict
     fleet_runner: Callable
@@ -428,6 +471,7 @@ class Bridge:
             token = self.token()
             entries = [(Route(alias, profile), token) for alias, profile in routes.items()]
             server = make_server(host, port, entries, self.runner)
+            server.log_root = self.root
             try:
                 threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True).start()
             except Exception:
